@@ -529,6 +529,46 @@ def test_an_outside_move_waits_for_idle_and_is_handled_once(setup: tuple[Path, P
     assert recorder.restarts == 1
 
 
+def test_restart_rechecks_a_bundle_built_while_head_moved(setup: tuple[Path, Path]) -> None:
+    app, other = setup
+    frontend = main_follow.FRONTEND
+    follower = Recorder(idle=False).follower(app)
+    follower.tick()
+    _land(
+        other,
+        {
+            "dodaios/core/a.py": "A = 2\n",
+            f"{frontend}/src/App.tsx": "export const version = 1;\n",
+            f"{frontend}/package-lock.json": "{}\n",
+        },
+        "update both halves",
+    )
+
+    def build(*, npm_install: bool) -> bool:
+        assert npm_install
+        _land(other, {f"{frontend}/package-lock.json": '{"updated": true}\n'}, "update packages")
+        _git(app, "pull", "-q", "--ff-only")
+        return True
+
+    follower._build = build  # type: ignore[method-assign]
+    follower.tick()
+
+    fresh = Recorder()
+    restarted = fresh.follower(app)
+    restarted.tick()
+    restarted.tick()
+    assert fresh.builds == [True]
+
+    current = Recorder()
+    current.follower(app).tick()
+    assert current.builds == []
+
+    _land(other, {f"{frontend}/src/App.tsx": "export const version = 2;\n"}, "update source")
+    _git(app, "pull", "-q", "--ff-only")
+    current.follower(app).tick()
+    assert current.builds == [False]
+
+
 def test_an_outside_move_of_files_the_app_never_loads_changes_nothing(
     setup: tuple[Path, Path],
 ) -> None:

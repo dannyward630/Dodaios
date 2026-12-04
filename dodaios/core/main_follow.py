@@ -72,6 +72,7 @@ _INSTALL_TIMEOUT_S = 15 * 60.0
 PACKAGE = Path(__file__).resolve().parents[1].name
 DIST = f"{PACKAGE}/ui/web/dist"
 FRONTEND = f"{PACKAGE}/ui/web/frontend"
+_BUNDLE_REVISION = f"{DIST}/.follow-main-source"
 #: Python outside these folders is never loaded by the running app.
 _NOT_APP_CODE = ("tests/", "scripts/", "docs/", "tools/")
 _NPM_INPUTS = {f"{FRONTEND}/package.json", f"{FRONTEND}/package-lock.json"}
@@ -320,9 +321,9 @@ class MainFollower:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._logged_reason = ""
-        #: The commit whose bundle is built and whose restart is accounted for:
-        #: the one this process started from, then every one handled since.
+        #: The newest commit whose checkout update has been handled.
         self._handled_head = ""
+        self._bundle_attempt = ""
 
     # ------------------------------------------------------------ lifecycle
 
@@ -410,6 +411,8 @@ class MainFollower:
                 self._handled_head = status.head
             if not status.head or status.head == status.remote:
                 status.blocked_by = []
+                if status.head and not self._sync_frontend():
+                    return status
                 self._note("")
                 if moved_outside and status.restart_pending and self._idle():
                     self._try_restart()
@@ -527,7 +530,7 @@ class MainFollower:
             register=_PACKAGE_FILE in changed
         ):
             return False
-        if frontend and not self._build(npm_install=any(path in _NPM_INPUTS for path in changed)):
+        if frontend and not self._sync_frontend(force=True):
             return False
         if backend:
             status.restart_pending = True
@@ -630,6 +633,60 @@ class MainFollower:
             len(blob) == 2 and blob[1] == "blob" and blob[0] == sha
             for sha, blob in zip(hashes, blobs, strict=True)
         )
+
+    def _frontend_revision(self) -> str:
+        head = _git(["rev-parse", "HEAD"], self.root)
+        if head.returncode != 0:
+            return ""
+        commit = head.stdout.strip()
+        tree = _git(["rev-parse", f"{commit}:{FRONTEND}"], self.root)
+        npm = _git(["ls-tree", commit, "--", *sorted(_NPM_INPUTS)], self.root)
+        if tree.returncode != 0 or npm.returncode != 0:
+            return ""
+        return f"{tree.stdout.strip()}\n{npm.stdout}"
+
+    def _sync_frontend(self, *, force: bool = False) -> bool:
+        if not (self.root / FRONTEND).is_dir():
+            return True
+        revision = self._frontend_revision()
+        if not revision:
+            self._note("The frontend revision could not be checked.")
+            return False
+        stamp = self.root / _BUNDLE_REVISION
+        try:
+            previous = stamp.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            previous = ""
+        except (OSError, UnicodeError) as exc:
+            logger.warning("Follow main: could not read the frontend revision: {}", exc)
+            previous = ""
+        index = stamp.parent / "index.html"
+        if not force and previous == revision and index.is_file():
+            return True
+        if not force and self._bundle_attempt == revision:
+            return False
+        self._bundle_attempt = revision
+        npm_install = previous.partition("\n")[2] != revision.partition("\n")[2]
+        busy = self.status.busy
+        try:
+            if not self._build(npm_install=npm_install):
+                return False
+        finally:
+            self.status.busy = busy
+        # A concurrent checkout update makes the build's inputs uncertain.
+        # Leave the previous stamp so a later round or process checks again.
+        if self._frontend_revision() != revision:
+            return True
+        if not index.is_file():
+            self._note("Building the frontend did not produce an index.html.")
+            return False
+        try:
+            stamp.write_text(revision, encoding="utf-8")
+        except OSError as exc:
+            self._note(f"Recording the frontend build failed: {exc}")
+            return False
+        self._bundle_attempt = ""
+        return True
 
     def _build(self, *, npm_install: bool) -> bool:
         npm = self._npm or shutil.which("npm")
