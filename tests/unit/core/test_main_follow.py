@@ -569,6 +569,29 @@ def test_restart_rechecks_a_bundle_built_while_head_moved(setup: tuple[Path, Pat
     assert current.builds == [False]
 
 
+def test_restart_rebuilds_after_a_failed_rebuild_of_the_same_source(
+    setup: tuple[Path, Path],
+) -> None:
+    app, other = setup
+    _land(other, {f"{main_follow.FRONTEND}/src/App.tsx": "export {};\n"}, "add frontend")
+    recorder = Recorder()
+    follower = recorder.follower(app)
+    follower.tick()
+    assert recorder.builds == [False]
+
+    def failed_build(*, npm_install: bool) -> bool:
+        assert not npm_install
+        _write(app, f"{DIST}/index.html", "<html>partial build</html>\n")
+        return False
+
+    follower._build = failed_build  # type: ignore[method-assign]
+    assert not follower._sync_frontend(force=True)
+
+    fresh = Recorder()
+    fresh.follower(app).tick()
+    assert fresh.builds == [False]
+
+
 def test_an_outside_move_of_files_the_app_never_loads_changes_nothing(
     setup: tuple[Path, Path],
 ) -> None:

@@ -665,6 +665,12 @@ class MainFollower:
             return True
         if not force and self._bundle_attempt == revision:
             return False
+        # An interrupted build can leave a partial bundle at the same revision.
+        try:
+            stamp.unlink(missing_ok=True)
+        except OSError as exc:
+            self._note(f"Clearing the previous frontend build record failed: {exc}")
+            return False
         self._bundle_attempt = revision
         npm_install = previous.partition("\n")[2] != revision.partition("\n")[2]
         busy = self.status.busy
@@ -674,7 +680,7 @@ class MainFollower:
         finally:
             self.status.busy = busy
         # A concurrent checkout update makes the build's inputs uncertain.
-        # Leave the previous stamp so a later round or process checks again.
+        # Without a stamp, a later round or process checks again.
         if self._frontend_revision() != revision:
             return True
         if not index.is_file():
